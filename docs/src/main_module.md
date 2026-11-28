@@ -272,11 +272,23 @@ struct Args {
 
 The library logs through the `log` crate, and this is where the log is shown, on standard error. When a rule runs, its note is shown in green. Every line of output of a command is shown with the note of its rule in yellow (the library passes it as the key-value pair `note`). Anything between backticks is shown in bold. Without `--debug`, debug messages are hidden. Colours are only used on a terminal, and not when `NO_COLOR` is set.
 
+On a terminal, the lines that commands are still drawing, like progress bars (the `brei::status` records), are shown in a footer below the log, one line per stream. Each new log line is written over the footer, after which the footer is drawn again. Footer lines are cut to the width of the terminal: a line that wraps would take more room than we move the cursor back up. Status lines change often, so the footer is drawn at most every 50 ms for them. Elsewhere, status lines are not shown at all; the finished lines are enough for a log file.
+
 ```rust
 //| id: main-logger
 struct Logger {
     level: log::LevelFilter,
     color: bool,
+    live: bool,
+    footer: std::sync::Mutex<Footer>,
+}
+
+/// The status lines at the bottom of the terminal, by stream: the note, and the text.
+#[derive(Default)]
+struct Footer {
+    status: std::collections::BTreeMap<u64, (String, String)>,
+    drawn: usize,
+    last: Option<std::time::Instant>,
 }
 
 impl Logger {
@@ -298,6 +310,95 @@ impl Logger {
             _ => part.to_string(),
         }).collect()
     }
+
+    /// Write a line over the footer, if any, and draw the footer again below it.
+    fn draw(&self, footer: &mut Footer, line: Option<&str>) {
+        use std::io::Write;
+        let mut out = String::new();
+        if footer.drawn > 0 {
+            out += &format!("\x1b[{}A\x1b[J", footer.drawn);
+        }
+        if let Some(line) = line {
+            out += line;
+            out.push('\n');
+        }
+        let (columns, rows) = terminal_size();
+        footer.drawn = 0;
+        for (note, text) in footer.status.values().take(rows.saturating_sub(1)) {
+            let room = columns.saturating_sub(note.chars().count() + 2);
+            let text: String = text.chars().take(room).collect();
+            out += &format!("{} {text}\n", self.paint("33", note));
+            footer.drawn += 1;
+        }
+        footer.last = Some(std::time::Instant::now());
+        let _ = std::io::stderr().lock().write_all(out.as_bytes());
+    }
+
+    fn status(&self, record: &log::Record) {
+        let kv = record.key_values();
+        let Some(id) = kv.get(log::kv::Key::from_str("stream")).and_then(|v| v.to_u64()) else { return };
+        let note = kv.get(log::kv::Key::from_str("note")).map(|v| v.to_string()).unwrap_or_default();
+        let text = plain(&record.args().to_string());
+        let mut footer = self.footer.lock().unwrap();
+        if text.trim().is_empty() {
+            if footer.status.remove(&id).is_none() {
+                return;
+            }
+        } else {
+            footer.status.insert(id, (note, text));
+            if footer.last.is_some_and(|last| last.elapsed() < std::time::Duration::from_millis(50)) {
+                return;
+            }
+        }
+        self.draw(&mut footer, None);
+    }
+}
+
+/// Text without escape sequences and control characters, so that we know how wide it is.
+fn plain(text: &str) -> String {
+    let mut out = String::new();
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\x1b' => match chars.next() {
+                Some('[') => {
+                    for c in chars.by_ref() {
+                        if ('\x40'..='\x7e').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    for c in chars.by_ref() {
+                        if c == '\x07' || c == '\\' {
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            },
+            '\t' => out.push(' '),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// The number of columns and rows of the terminal on standard error.
+#[cfg(unix)]
+fn terminal_size() -> (usize, usize) {
+    // SAFETY: `TIOCGWINSZ` only fills in the `winsize` we pass.
+    let mut size: libc::winsize = unsafe { std::mem::zeroed() };
+    match unsafe { libc::ioctl(2, libc::TIOCGWINSZ, &mut size) } {
+        0 if size.ws_col > 0 && size.ws_row > 0 => (size.ws_col as usize, size.ws_row as usize),
+        _ => (80, 24),
+    }
+}
+
+#[cfg(not(unix))]
+fn terminal_size() -> (usize, usize) {
+    (80, 24)
 }
 
 impl log::Log for Logger {
@@ -308,6 +409,12 @@ impl log::Log for Logger {
     fn log(&self, record: &log::Record) {
         use log::Level;
         if !self.enabled(record.metadata()) {
+            return;
+        }
+        if record.target() == "brei::status" {
+            if self.live {
+                self.status(record);
+            }
             return;
         }
         let message = record.args().to_string();
@@ -322,7 +429,10 @@ impl log::Log for Logger {
             (Level::Warn, _) => format!("{} {}", self.paint("33", "warning:"), self.highlight(&message)),
             (Level::Error, _) => format!("{} {}", self.paint("1;31", "error:"), self.highlight(&message)),
         };
-        eprintln!("{line}");
+        match self.live {
+            true => self.draw(&mut self.footer.lock().unwrap(), Some(&line)),
+            false => eprintln!("{line}"),
+        }
     }
 
     fn flush(&self) {}
@@ -330,8 +440,10 @@ impl log::Log for Logger {
 
 fn init_logger(debug: bool) {
     let level = if debug { log::LevelFilter::Debug } else { log::LevelFilter::Info };
-    let color = std::io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none();
-    if log::set_logger(Box::leak(Box::new(Logger { level, color }))).is_ok() {
+    let live = std::io::stderr().is_terminal();
+    let color = live && std::env::var_os("NO_COLOR").is_none();
+    let logger = Logger { level, color, live, footer: Default::default() };
+    if log::set_logger(Box::leak(Box::new(logger))).is_ok() {
         log::set_max_level(level);
     }
 }

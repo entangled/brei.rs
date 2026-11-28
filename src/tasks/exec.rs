@@ -1,9 +1,10 @@
 // ~/~ begin <<docs/src/brei.md#brei::src/tasks/exec.rs>>[init]
 use std::env;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, SystemTime};
 use tempfile::{NamedTempFile, TempPath};
@@ -184,16 +185,61 @@ fn is_executable(path: &Path) -> bool {
 }
 // ~/~ end
 // ~/~ begin <<docs/src/brei.md#brei::exec-run-command>>[init]
-fn forward(stream: impl Read + Send + 'static, note: &str) -> thread::JoinHandle<std::io::Result<Vec<u8>>> {
+/// Each forwarded stream gets a number, so that the log can keep a status line for it.
+static STREAMS: AtomicU64 = AtomicU64::new(0);
+
+fn forward(mut stream: impl Read + Send + 'static, note: &str) -> thread::JoinHandle<std::io::Result<Vec<u8>>> {
     let note = note.to_string();
+    let id = STREAMS.fetch_add(1, Ordering::Relaxed);
     thread::spawn(move || {
-        let mut reader = BufReader::new(stream);
+        let output = |text: &[u8]| {
+            log::info!(target: "brei::output", note = note.as_str(); "{}", String::from_utf8_lossy(text).trim_end());
+        };
+        let status = |text: &[u8]| {
+            log::info!(target: "brei::status", note = note.as_str(), stream = id; "{}", String::from_utf8_lossy(text));
+        };
+        let mut buffer = [0; 8192];
+        // The text after the last `\r` or `\n`, and the text that was drawn before the last `\r`.
         let mut line = Vec::new();
-        while reader.read_until(b'\n', &mut line)? > 0 {
-            log::info!(target: "brei::output", note = note.as_str(); "{}", String::from_utf8_lossy(&line).trim_end());
-            line.clear();
+        let mut drawn = Vec::new();
+        let mut shown = Vec::new();
+        let result = loop {
+            let n = match stream.read(&mut buffer) {
+                Ok(0) => break Ok(()),
+                Ok(n) => n,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => break Err(e),
+            };
+            for &byte in &buffer[..n] {
+                match byte {
+                    b'\n' => {
+                        if !shown.is_empty() {
+                            status(b"");
+                            shown.clear();
+                        }
+                        output(if line.is_empty() { &drawn } else { &line });
+                        line.clear();
+                        drawn.clear();
+                    }
+                    b'\r' if !line.is_empty() => drawn = std::mem::take(&mut line),
+                    b'\r' => {}
+                    _ => line.push(byte),
+                }
+            }
+            let current = if line.is_empty() { &drawn } else { &line };
+            if *current != shown {
+                status(current);
+                shown.clone_from(current);
+            }
+        };
+        let last = if line.is_empty() { &drawn } else { &line };
+        if !last.is_empty() {
+            output(last);
         }
-        Ok(Vec::new())
+        if !shown.is_empty() {
+            status(b"");
+        }
+        result.map(|_| Vec::new())
     })
 }
 
